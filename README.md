@@ -1,238 +1,364 @@
-# Financial Year Email Archiver (Production Guide: Phase 1, 2 & 3)
+# FinDrop – Automated Financial Report Archiver
 
-A production-grade Python automation system that dynamically generates and maintains a financial-year-based archive hierarchy (April 1 to March 31), automatically ingests qualifying `.xlsx` attachments from Gmail using OAuth 2.0, and operates headlessly as a Windows background service with a local web control panel.
+**FinDrop** automatically checks a Gmail inbox for Excel (`.xlsx`) email attachments and files each spreadsheet into an organized **Indian Financial Year** folder hierarchy (`FY YYYY-YY / Month / DD-MMM-YYYY`), while giving you a local web dashboard to monitor and control everything.
+
+It is built in Python to run either interactively on your computer or headlessly in the background as a Windows Service—with zero duplicate downloads and zero overwritten files.
 
 ---
 
-## 1. Architecture Overview (Phase 3)
+## Table of Contents
 
-The application is structured for long-term deployment on a private Windows Server accessed by workers via Remote Desktop (RDP). The automation does **not** depend on an active RDP session.
+1. [What FinDrop Does (Plain Overview)](#1-what-findrop-does-plain-overview)
+2. [How Files Are Organized](#2-how-files-are-organized)
+3. [Project Folder Structure](#3-project-folder-structure)
+4. [Prerequisites](#4-prerequisites)
+5. [Step-by-Step Setup Guide (From Scratch)](#5-step-by-step-setup-guide-from-scratch)
+6. [Configuration Reference (`config/config.yaml`)](#6-configuration-reference-configconfigyaml)
+7. [Running FinDrop & Using the Web Control Panel](#7-running-findrop--using-the-web-control-panel)
+8. [All CLI Commands Reference](#8-all-cli-commands-reference)
+9. [Deploying as a 24/7 Windows Background Service (NSSM)](#9-deploying-as-a-247-windows-background-service-nssm)
+10. [Safety, Deduplication & Reliability Guarantees](#10-safety-deduplication--reliability-guarantees)
+11. [Running the Automated Test Suite](#11-running-the-automated-test-suite)
+12. [Troubleshooting & Backup Policy](#12-troubleshooting--backup-policy)
 
+---
+
+## 1. What FinDrop Does (Plain Overview)
+
+1. **Reads Gmail Safely (Read-Only):** Connects to your Gmail account using Google OAuth 2.0 (`gmail.readonly` permission—it never modifies, deletes, or sends emails).
+2. **Filters Strictly for `.xlsx` Files:** Picks up `.xlsx` attachments (case-insensitive, including `.XLSX`) and ignores `.xls`, `.xlsm`, `.xlsb`, `.pdf`, `.csv`, images, and other file types.
+3. **Uses India Standard Time (`Asia/Kolkata`):** Converts each email's UTC timestamp to your configured timezone so late-night/early-morning emails land on the exact right local date.
+4. **Files by Indian Financial Year (April 1 – March 31):** Automatically creates the required `FY YYYY-YY / Month / DD-MMM-YYYY` folder tree, including `29-Feb` only in valid leap years.
+5. **Never Duplicates or Overwrites:** Remembers every processed attachment in a local SQLite database (`data/archiver.db`). If two different emails send `Report.xlsx` on the same day, both are kept (`Report.xlsx` and `Report (1).xlsx`).
+6. **Provides a Private Control Panel:** Runs a local dashboard at `http://127.0.0.1:8000` where you can **Start**, **Stop (Pause)**, or manually trigger **Run Processing Now**, and view recent activity.
+
+---
+
+## 2. How Files Are Organized
+
+Every archived `.xlsx` file is stored under your configured `archive_root` (default: `./data/archive`) like this:
+
+```text
+data/archive/
+├── FY 2026-27/
+│   ├── April/
+│   │   ├── 01-Apr-2026/
+│   │   │   └── Opening_Balances.xlsx
+│   │   └── ...
+│   ├── ...
+│   ├── October/
+│   │   ├── 08-Oct-2026/
+│   │   │   ├── Sales_Report.xlsx
+│   │   │   └── Sales_Report (1).xlsx
+│   │   └── ...
+│   └── March/
+│       └── 31-Mar-2027/
+└── FY 2027-28/          <-- Automatically created on April 1 (leap year includes 29-Feb-2028)
 ```
-Windows Server (Session 0 / Background Service)
-│
-├── Financial Year Email Archiver Service (app/service.py)
-│   │
-│   ├── Background Polling Worker (Thread)
-│   │   ├── Evaluates Automation State (ENABLED / STOPPED)
-│   │   ├── Respects Concurrency Lock
-│   │   ├── Executes Gmail Ingestion Cycle (Every N seconds)
-│   │   └── Provisions Missing Financial-Year Structures Dynamically
-│   │
-│   └── Local Web Control Panel (FastAPI + Uvicorn)
-│       ├── Bound to 127.0.0.1:8000 (Private Access Only)
-│       ├── Real-time Telemetry & KPIs
-│       ├── START AUTOMATION / STOP AUTOMATION Controls
-│       └── Manual "RUN PROCESSING NOW" Control
-│
-├── SQLite Database (data/archiver.db)
-│   └── Deduplication tracking for Gmail message ID + attachment ID
-│
-└── Archive Folders (data/archive/)
-    └── FY YYYY-YY / Month / DD-MMM-YYYY / *.xlsx
+
+---
+
+## 3. Project Folder Structure
+
+```text
+FinDrop/
+├── app/
+│   ├── __init__.py
+│   ├── config_manager.py     # Loads & atomically updates config/config.yaml
+│   ├── date_utils.py         # UTC-to-Asia/Kolkata timestamp conversion
+│   ├── db.py                 # SQLite deduplication & processing history
+│   ├── email_processor.py    # Email scanning, filtering, dry-run, and file saving
+│   ├── financial_year.py     # April 1 – March 31 FY engine & leap-year calendar
+│   ├── folder_manager.py     # Idempotent FY/Month/Date directory builder
+│   ├── gmail_client.py       # Gmail API & OAuth 2.0 client
+│   ├── logger.py             # Console + file logger (logs/archiver.log)
+│   ├── main.py               # CLI entry point (auth, check, dry-run, diagnostics, single cycle)
+│   ├── models.py             # Typed dataclasses for config, attachments, and telemetry
+│   ├── service.py            # Unified runner (Background Worker + FastAPI Web UI)
+│   ├── worker.py             # Thread-safe polling loop with concurrency lock
+│   └── web/
+│       ├── app.py            # FastAPI routes and JSON API
+│       └── templates/
+│           └── dashboard.html # Web Control Panel UI
+├── config/
+│   └── config.yaml           # Main configuration file (credentials/tokens stay local & gitignored)
+├── data/
+│   └── archive/              # Default destination for archived .xlsx files
+├── logs/                     # Application and Windows service logs
+├── scripts/
+│   ├── install_windows_service.ps1    # Installs FinDrop as a Windows Service via NSSM
+│   └── uninstall_windows_service.ps1  # Stops & removes the Windows Service
+├── tests/                    # Automated pytest suite (109 tests, fully mocked)
+├── .gitignore
+├── requirements.txt
+└── README.md
 ```
 
 ---
 
-## 2. Web Control Panel (FastAPI)
+## 4. Prerequisites
 
-The control panel provides a clean, responsive HTML dashboard accessible via standard browser:
-
-- **URL**: `http://127.0.0.1:8000` (or configured host/port)
-- **Status Badges**:
-  - `Automation: RUNNING` (Green) when enabled
-  - `Automation: STOPPED` (Red) when paused
-  - `App: Active`
-- **Telemetry Displayed**:
-  - Active Financial Year (`FY 2026-27`) & Current Date (`07-Oct-2026`) in `Asia/Kolkata`
-  - Total Archived `.xlsx` Attachments count
-  - Failed Attachments count
-  - Last Execution Cycle timestamp & status (`SUCCESS` / `FAILED` / `IDLE`)
-  - Last Successful Archive time
-  - Background Worker polling interval
-  - Recent processing activity table (timestamp, filename, received date, message ID, destination)
-
-### Control Actions:
-1. **START AUTOMATION**: Sets `automation.enabled = true` in memory and config. Background polling resumes processing incoming emails.
-2. **STOP AUTOMATION**: Sets `automation.enabled = false`. Background worker pauses polling.
-   - **Crucial Safety Guarantee**: STOPPING automation does **not** kill the Python process, terminate the web server, modify files, delete archives, or alter SQLite history. The web interface remains fully operational.
-3. **RUN PROCESSING NOW**: Triggers one immediate Gmail processing cycle.
-   - Rejects execution with HTTP 400 if automation is STOPPED.
-   - Rejects execution with HTTP 409 if another cycle is already running (concurrency protection).
+* **Operating System:** Windows 10/11 or Windows Server (works on other OSes for local CLI/web use; the NSSM service scripts target Windows).
+* **Python:** Python **3.11** or higher ([python.org/downloads](https://www.python.org/downloads/)). During Windows installation, check **"Add Python to PATH"**.
+* **Google Account & Google Cloud Project:** Needed once to generate your `credentials.json` OAuth client file for Gmail read-only access.
+* **NSSM (Optional — only for Windows Background Service):** Needed if you want FinDrop to start automatically on boot without anyone logged in.
 
 ---
 
-## 3. Concurrency & Collision Protection
+## 5. Step-by-Step Setup Guide (From Scratch)
 
-1. **Cycle Mutex Lock**:
-   A thread-safe lock (`_cycle_lock`) guarantees that the background worker loop and a manual "RUN NOW" button can **never** execute simultaneous duplicate cycles.
-2. **Attachment Deduplication (SQLite)**:
-   The database enforces `UNIQUE(message_id, attachment_id)`. Re-polling the mailbox skips previously archived attachments.
-3. **File Collision Renaming**:
-   If an email on the same date has an attachment with the same filename (`Report.xlsx`), it is saved as `Report (1).xlsx`, `Report (2).xlsx`. Existing files are never overwritten.
+### Step 1: Download / Clone the Project
+
+```powershell
+git clone https://github.com/<your-username>/<your-repo-name>.git
+cd <your-repo-name>
+```
+
+### Step 2: Create a Virtual Environment & Install Dependencies
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+*(If PowerShell blocks `Activate.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or use `.\.venv\Scripts\python.exe` directly.)*
+
+### Step 3: Create Gmail API Credentials (`config/credentials.json`)
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
+2. Go to **APIs & Services → Library**, search for **Gmail API**, and click **Enable**.
+3. Go to **APIs & Services → OAuth consent screen**:
+   * Choose **External** (or **Internal** if using Google Workspace).
+   * Fill in the required App name and support email.
+   * Under **Scopes**, add `https://www.googleapis.com/auth/gmail.readonly` (or leave default and allow at sign-in).
+   * If your app is in **Testing** mode, add your target Gmail address under **Test users**.
+4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   * Application type: **Desktop app**.
+   * Name it (e.g. `FinDrop Desktop Client`) and click **Create**.
+5. Click **Download JSON**, rename the downloaded file to `credentials.json`, and place it at:
+   ```text
+   config/credentials.json
+   ```
+
+> **Security Note:** Never commit `config/credentials.json` or `config/token.json` to GitHub. Both are already excluded in `.gitignore`.
+
+### Step 4: Configure Your Archive Destination (`config/config.yaml`)
+
+Open `config/config.yaml` and set `archive_root` to the folder where you want spreadsheets saved—for example `./data/archive` or an absolute Windows path like `D:\Excel_Archive`. See [Section 6](#6-configuration-reference-configconfigyaml) for every setting.
+
+### Step 5: Authenticate Your Gmail Account (One-Time Sign-In)
+
+Run the safe authentication command:
+
+```powershell
+python -m app.main --auth-gmail
+```
+
+* Your browser will open to Google's sign-in screen.
+* Sign in with the Gmail account whose `.xlsx` attachments you want archived and grant read-only Gmail access.
+* This saves your reusable OAuth token to `config/token.json` without downloading any emails or modifying files.
+
+### Step 6: Verify Connection & Preview Safely (Recommended)
+
+Verify that your saved token works:
+
+```powershell
+python -m app.main --check-gmail
+```
+
+Run a read-only dry-run preview (inspects matching emails and shows where files *would* go without downloading or saving anything):
+
+```powershell
+python -m app.main --dry-run
+```
 
 ---
 
-## 4. Configuration (`config/config.yaml`)
+## 6. Configuration Reference (`config/config.yaml`)
 
 ```yaml
-# Root archive directory
-archive_root: "./data/archive"
+# Root directory where FY folders are created.
+# Can be relative (./data/archive) or an absolute Windows path (D:\Excel_Archive or \\server\share\archive).
+archive_root: ./data/archive
 
-# Financial Year Boundary Definitions (April 1 to March 31)
+# Financial Year boundary definitions (April 1 to March 31)
 financial_year:
   start_month: 4
   start_day: 1
   end_month: 3
   end_day: 31
 
-# Automation Control & Background Worker Polling
+# Automation control & background worker polling
 automation:
-  enabled: false
-  polling_interval_seconds: 60
+  enabled: false               # Kept false by default for safety; enable via Dashboard or --start
+  polling_interval_seconds: 60 # How often the background worker checks Gmail when enabled
 
-# Local Web Control Panel
+# Local Web Control Panel address (keep 127.0.0.1 for private local/RDP access)
 web:
-  host: "127.0.0.1"
+  host: 127.0.0.1
   port: 8000
 
-# Timezone conversion for Gmail internalDate
-timezone: "Asia/Kolkata"
+# Timezone used to convert Gmail UTC timestamps into local archive dates
+timezone: Asia/Kolkata
 
-# File filter
+# Allowed attachment extensions (case-insensitive)
 archive:
   allowed_extensions:
-    - ".xlsx"
+  - .xlsx
 
-# Gmail API Configuration
+# Gmail API search & credential paths
 gmail:
   enabled: true
-  credentials_file: "./config/credentials.json"
-  token_file: "./config/token.json"
-  query: "has:attachment filename:xlsx"
-  max_results: 50
+  credentials_file: ./config/credentials.json
+  token_file: ./config/token.json
+  query: has:attachment filename:xlsx
+  max_results: 50              # Max candidate messages fetched per cycle (newest first)
 
-# SQLite Processing Database
+# SQLite database used for duplicate protection & activity history
 database:
-  db_path: "./data/archiver.db"
+  db_path: ./data/archiver.db
 ```
 
 ---
 
-## 5. Local Execution Commands
+## 7. Running FinDrop & Using the Web Control Panel
 
-### Run Full Service (Background Worker + Web UI)
+### Start the Full Service (Background Worker + Web Dashboard)
+
 ```powershell
 python -m app.service
-# Or via main:
+# Or equivalently:
 python -m app.main --serve
 ```
 
-# One-time Gmail OAuth authentication (safe sign-in, does not process emails or start worker)
-python -m app.main --auth-gmail
+To use a custom config, host, or port:
 
-# Safe Gmail connection check (verifies saved token using users.getProfile without processing)
-python -m app.main --check-gmail
-
-# Safe Dry-Run / Preview (inspects candidate .xlsx emails, FY dates, and duplicates without archiving)
-python -m app.main --dry-run
-# Or with specific evaluation date:
-python -m app.main --dry-run --date 2026-10-09
-
-# Run single cycle
-python -m app.main
-
-# Check automation status
-python -m app.main --status
-
-# Start / stop via CLI
-python -m app.main --start
-python -m app.main --stop
+```powershell
+python -m app.service --config .\config\config.yaml --host 127.0.0.1 --port 8000
 ```
+
+### Open the Web Control Panel
+
+Open your browser to:
+
+* **Dashboard:** [http://127.0.0.1:8000](http://127.0.0.1:8000)
+
+From the dashboard you can:
+* **Check Status Badges:** See whether the app is active, which Gmail mailbox is connected, and whether automation is `RUNNING` (green) or `STOPPED` (red).
+* **START AUTOMATION:** Enables automatic background polling (and saves `automation.enabled: true` to `config/config.yaml`).
+* **STOP AUTOMATION:** Pauses automatic polling **without** shutting down the server, deleting archives, or altering the SQLite database.
+* **RUN PROCESSING NOW:** Runs one immediate archive cycle (rejected with HTTP `400` if automation is stopped, or HTTP `409` if a cycle is already running).
+* **Inspect Telemetry & Activity:** View the active Financial Year, total saved/failed counts, last cycle time/status, and a live table of the 25 most recent processed attachments.
+
+### Web API Endpoints
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/` | HTML Control Panel dashboard |
+| `GET` | `/api/status` | JSON health & telemetry status |
+| `POST` | `/api/automation/start` | Enable background automation |
+| `POST` | `/api/automation/stop` | Pause background automation |
+| `POST` | `/api/automation/run-now` | Trigger one immediate cycle (requires automation enabled) |
+| `GET` | `/api/history` | JSON list of up to 50 recent attachment records |
 
 ---
 
-## 6. Windows Server Production Deployment (NSSM)
+## 8. All CLI Commands Reference
 
-To ensure the archiver runs independently of RDP sessions and starts automatically on system boot, deploy the application as a Windows Service using **NSSM (Non-Sucking Service Manager)**.
+Run any command from the project root with your virtual environment activated:
 
-### Prerequisites on Windows Server
-1. Python 3.11+ installed.
-2. Download NSSM from [https://nssm.cc/download](https://nssm.cc/download) and place `nssm.exe` in `C:\Windows\System32\` (or `C:\nssm\`).
-3. Complete the initial one-time OAuth authentication to create `config/token.json`.
+| Command | What It Does |
+| :--- | :--- |
+| `python -m app.service` | Starts the background polling worker + FastAPI web dashboard |
+| `python -m app.main --serve` | Same as `python -m app.service` |
+| `python -m app.main --auth-gmail` | Opens browser for one-time Gmail OAuth sign-in (`--auth` is an alias) |
+| `python -m app.main --check-gmail` | Verifies the saved OAuth token via `users.getProfile` without touching emails/files |
+| `python -m app.main --dry-run` | Read-only preview of matching emails, target FY paths, and duplicate status (`--preview` is an alias) |
+| `python -m app.main --dry-run --date 2026-10-08` | Dry-run preview evaluated for a specific date (`YYYY-MM-DD`) |
+| `python -m app.main --diag-search` | Compares unbounded Gmail results vs FY-bounded query results (`--search-diag` is an alias; adjust cap with `--diag-limit N`) |
+| `python -m app.main` | Runs a single archiver cycle (builds FY folders + processes Gmail if automation is enabled) |
+| `python -m app.main --skip-gmail` | Runs a single cycle to build/verify FY folders only without calling Gmail |
+| `python -m app.main --status` | Prints whether `automation.enabled` is currently `ENABLED` or `DISABLED` |
+| `python -m app.main --start` | Sets `automation.enabled: true` in `config/config.yaml` |
+| `python -m app.main --stop` | Sets `automation.enabled: false` in `config/config.yaml` |
 
-### Install Service (Automated Script)
-Run PowerShell as Administrator:
+> **Tip:** If the web service (`app.service`) is already running, toggle automation from the web dashboard rather than CLI `--start`/`--stop`, because the running service holds its active state in memory.
+
+---
+
+## 9. Deploying as a 24/7 Windows Background Service (NSSM)
+
+To keep FinDrop running independently of Remote Desktop (RDP) logouts and start automatically when Windows boots:
+
+1. **Complete interactive OAuth sign-in first:** Run `python -m app.main --auth-gmail` so `config/token.json` exists.
+2. **Download NSSM:** Get NSSM from [https://nssm.cc/download](https://nssm.cc/download) and place `nssm.exe` in `C:\Windows\System32\`, `C:\nssm\`, or `<project-root>\bin\`.
+3. **Install & start the service** (run PowerShell **as Administrator** in the project root):
+   ```powershell
+   powershell.exe -ExecutionPolicy Bypass -File .\scripts\install_windows_service.ps1
+   ```
+   *(If using a `.venv`, the script automatically detects `.venv\Scripts\python.exe` if global `python.exe` isn't found, or you can pass `-PythonExe "C:\path\to\.venv\Scripts\python.exe"`.)*
+4. **Verify:** Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser and click **START AUTOMATION** when ready to go live.
+
+### Service Management Commands (Administrator PowerShell)
+
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\scripts\install_windows_service.ps1
-```
+Get-Service FYEmailArchiverService      # Check service status
+Start-Service FYEmailArchiverService    # Start service
+Stop-Service FYEmailArchiverService     # Stop service
+Restart-Service FYEmailArchiverService  # Restart service
 
-### Manual Service Management Commands
-```powershell
-# Check service status
-Get-Service FYEmailArchiverService
-
-# Start service
-Start-Service FYEmailArchiverService
-# Or via NSSM:
-nssm start FYEmailArchiverService
-
-# Stop service
-Stop-Service FYEmailArchiverService
-# Or via NSSM:
-nssm stop FYEmailArchiverService
-
-# Restart service
-Restart-Service FYEmailArchiverService
-# Or via NSSM:
-nssm restart FYEmailArchiverService
-
-# Uninstall service
+# Uninstall service completely:
 powershell.exe -ExecutionPolicy Bypass -File .\scripts\uninstall_windows_service.ps1
 ```
 
-### Viewing Logs
-- Application log: `logs/archiver.log`
-- Service stdout: `logs/service_stdout.log`
-- Service stderr: `logs/service_stderr.log`
+### Service Logs
+* **Application log:** `logs/archiver.log`
+* **Service stdout:** `logs/service_stdout.log`
+* **Service stderr:** `logs/service_stderr.log`
 
 ---
 
-## 7. Running the Automated Test Suite
+## 10. Safety, Deduplication & Reliability Guarantees
 
-All 109 tests execute with mocks and isolated environments. No live Gmail connection is required.
+* **Non-Destructive Folder Creation:** `FolderManager` only creates missing directories; existing FY folders and archived spreadsheets are never deleted or modified.
+* **Cycle Mutex Lock:** `BackgroundWorker` uses a thread lock (`_cycle_lock`) so scheduled polling and manual **RUN PROCESSING NOW** clicks can never run simultaneously.
+* **SQLite Deduplication:** `data/archiver.db` enforces `UNIQUE(message_id, attachment_id)`. Successfully archived attachments are skipped on future polls; failed downloads are recorded as `FAILED` and automatically retried on later cycles.
+* **Filename Sanitization & Collision Protection:** Strips unsafe path characters (`<>:"/\|?*`) and renames duplicate filenames on the same date (`Report.xlsx` → `Report (1).xlsx` → `Report (2).xlsx`).
+* **Python-Side Date Boundary Check:** Gmail `after:` / `before:` search filters operate on UTC calendar days, so FinDrop widens the search by 1 day and strictly verifies each email's `Asia/Kolkata` date in Python before archiving.
+
+---
+
+## 11. Running the Automated Test Suite
+
+All **109 automated tests** run offline using mocks and isolated temporary directories (no live Gmail account required):
 
 ```powershell
 python -m pytest -v
 ```
 
-### Test Breakdown:
-- **Core & Financial Year** (`tests/test_financial_year.py`, `test_folder_manager.py`, `test_automation_state.py`): 20 tests
-- **Gmail Client, Auth, Dry-Run & Diagnostics** (`tests/test_gmail_auth_cli.py`, `test_gmail_dry_run.py`, `test_gmail_processor.py`, `test_gmail_search_diagnostic.py`): 60 tests
-- **Web Control Panel & Concurrency** (`tests/test_phase3_control_panel.py`): 16 tests
-- **Requirements Compliance** (`tests/test_requirements_compliance.py`): 13 tests
-- **Total: 109 / 109 Passed (100%)**
+### Test Breakdown
+* **Core & Financial Year** (`tests/test_financial_year.py`, `test_folder_manager.py`, `test_automation_state.py`): 20 tests
+* **Gmail Client, Auth, Dry-Run & Diagnostics** (`tests/test_gmail_auth_cli.py`, `tests/test_gmail_dry_run.py`, `tests/test_gmail_processor.py`, `tests/test_gmail_search_diagnostic.py`): 60 tests
+* **Web Control Panel & Concurrency** (`tests/test_phase3_control_panel.py`): 16 tests
+* **Requirements Compliance** (`tests/test_requirements_compliance.py`): 13 tests
+* **Total: 109 / 109 Passed**
 
 ---
 
-## 8. Backup & Maintenance Policy
+## 12. Troubleshooting & Backup Policy
 
-1. **`data/archive/`**: Regularly backup this directory using Windows Server Backup, Robocopy, or snapshot tools. The archiver **never deletes or prunes** historical archives.
-2. **`data/archiver.db`**: Include in regular file backups. Stores message deduplication records.
-3. **`config/credentials.json` & `config/token.json`**: Store in a secure password vault or configuration backup.
-4. **Maintenance**: Monitor `logs/archiver.log` periodically for email format anomalies.
+### Common Issues
+* **`Saved OAuth token ... is missing or invalid` / `invalid_grant`:**
+  Your Google OAuth refresh token has expired or been revoked (common for Google Cloud apps still in "Testing" mode after 7 days). Re-run `python -m app.main --auth-gmail` to refresh `config/token.json`.
+* **Older emails in the same Financial Year aren't showing up:**
+  `config/config.yaml` defaults to `gmail.max_results: 50` (newest 50 messages). Run `python -m app.main --diag-search` to check if your inbox has more matching emails than `max_results`, and increase `max_results` if needed.
+* **Dashboard says `Automation: STOPPED` and `RUN PROCESSING NOW` returns an error:**
+  Click **START AUTOMATION** first. By design, manual runs are blocked while automation is paused.
 
----
-
-## 9. Client Server Configuration Checklist
-
-Before going live on the client's production Windows server:
-
-1. [ ] Install Python 3.11+ on the server.
-2. [ ] Clone/copy repository to `C:\FinancialYearEmailArchiver` (or desired directory).
-3. [ ] Run `python -m pip install -r requirements.txt`.
-4. [ ] Place client `credentials.json` into `config/credentials.json`.
-5. [ ] Run `python -m app.main --auth-gmail` once interactively from an RDP session to authenticate in browser and generate `config/token.json`.
-6. [ ] Install Windows Service via `scripts/install_windows_service.ps1`.
-7. [ ] Open browser to `http://127.0.0.1:8000` to verify control panel dashboard is running.
-8. [ ] Log out of Remote Desktop session and verify service continues archiving incoming `.xlsx` emails.
+### Backup Policy
+Include these local items in your regular server backup (they are intentionally excluded from Git):
+1. `data/archive/` (or your custom `archive_root`) — all archived `.xlsx` spreadsheets.
+2. `data/archiver.db` — deduplication and audit history.
+3. `config/credentials.json` & `config/token.json` — store in a secure vault.
