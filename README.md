@@ -1,4 +1,4 @@
-#FinDrop – Automated Financial Report Archiver
+# FinDrop – Automated Financial Report Archiver
 
 **FinDrop** automatically checks a Gmail inbox for Excel (`.xlsx`) email attachments and files each spreadsheet into an organized **Indian Financial Year** folder hierarchy (`FY YYYY-YY / Month / DD-MMM-YYYY`), while giving you a local web dashboard to monitor and control everything.
 
