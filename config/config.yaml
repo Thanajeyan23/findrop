@@ -1,0 +1,43 @@
+# Financial Year Email Archiver Configuration
+#
+# Archive Root:
+# Set this to the target archive root folder on the Windows server.
+# Can be a relative path (e.g. ./data/archive) or an absolute Windows path
+# (e.g. D:\Excel_Archive or \\server\share\archive).
+# Subfolders are created automatically in the format:
+#   <archive_root>\FY YYYY-YY\<Month>\<DD-MMM-YYYY>\<filename>.xlsx
+archive_root: ./data/archive
+
+financial_year:
+  start_month: 4
+  start_day: 1
+  end_month: 3
+  end_day: 31
+
+# Automation control state:
+# Must remain false by default. Do not enable until deployment.
+automation:
+  enabled: false
+  polling_interval_seconds: 60
+
+web:
+  host: 127.0.0.1
+  port: 8000
+
+# Timezone for received email timestamp conversion and FY boundaries:
+timezone: Asia/Kolkata
+
+archive:
+  allowed_extensions:
+  - .xlsx
+
+gmail:
+  enabled: true
+  credentials_file: ./config/credentials.json
+  token_file: ./config/token.json
+  query: has:attachment filename:xlsx
+  max_results: 50
+
+database:
+  db_path: ./data/archiver.db
+

@@ -1,0 +1,42 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches and test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+
+# Sensitive credentials and tokens (NEVER COMMIT)
+credentials.json
+token.json
+config/credentials.json
+config/token.json
+client_secret*.json
+
+# SQLite databases & local data
+data/*.db
+data/archiver.db
+*.sqlite3
+
+# Archived Excel files & generated FY folders (NEVER COMMIT)
+data/archive/*
+!data/archive/.gitkeep
+*.xlsx
+
+# Logs
+logs/*
+!logs/.gitkeep
+logs/*.log
+*.log
+
+# IDE specific
+.idea/
+.vscode/
+*.swp
